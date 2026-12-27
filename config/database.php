@@ -23,29 +23,42 @@ function loadEnv(string $path): void
     }
 }
 
-function getDB(): PDO
+function getMongoConfig(): array
 {
-    static $pdo = null;
-    if ($pdo instanceof PDO) {
-        return $pdo;
-    }
-
     loadEnv(dirname(__DIR__) . '/.env');
 
-    $host = $_ENV['DB_HOST'] ?? '127.0.0.1';
-    $port = $_ENV['DB_PORT'] ?? '3306';
-    $name = $_ENV['DB_NAME'] ?? 'klinik_sehat_plus';
-    $user = $_ENV['DB_USER'] ?? 'root';
-    $pass = $_ENV['DB_PASS'] ?? '';
+    $uri = $_ENV['MONGODB_URI'] ?? getenv('MONGODB_URI') ?: 'mongodb://127.0.0.1:27017';
+    $db = $_ENV['MONGODB_DB'] ?? getenv('MONGODB_DB') ?: 'klinik_sehat_plus';
 
-    $dsn = "mysql:host={$host};port={$port};dbname={$name};charset=utf8mb4";
-    $pdo = new PDO($dsn, $user, $pass, [
-        PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
-        PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
-        PDO::ATTR_EMULATE_PREPARES => false,
-    ]);
+    return [
+        'uri' => (string)$uri,
+        'db' => (string)$db,
+    ];
+}
 
-    return $pdo;
+function getMongoManager(): MongoDB\Driver\Manager
+{
+    static $manager = null;
+    if ($manager instanceof MongoDB\Driver\Manager) {
+        return $manager;
+    }
+
+    if (!class_exists(MongoDB\Driver\Manager::class)) {
+        jsonResponse(500, [
+            'message' => 'Ekstensi PHP mongodb belum aktif. Pasang php_mongodb.dll di D:\\PEMWEB\\php\\ext lalu aktifkan di php.ini.',
+        ]);
+    }
+
+    $cfg = getMongoConfig();
+    $manager = new MongoDB\Driver\Manager($cfg['uri']);
+
+    return $manager;
+}
+
+function mongoNs(string $collection): string
+{
+    $cfg = getMongoConfig();
+    return $cfg['db'] . '.' . $collection;
 }
 
 function jsonResponse(int $status, array $payload): void
