@@ -42,7 +42,8 @@ if (!is_array($input)) {
     $input = $_POST;
 }
 
-$pdo = getDB();
+$manager = getMongoManager();
+$usersNs = mongoNs('users');
 
 if ($action === 'register') {
     $nikOrRm = trim((string)($input['nik_or_rm'] ?? ''));
@@ -53,24 +54,33 @@ if ($action === 'register') {
         jsonResponse(400, ['message' => 'NIK/No. RM min 5 karakter, nama min 3, password min 6.']);
     }
 
-    $check = $pdo->prepare('SELECT id FROM users WHERE nik_or_rm = :nik LIMIT 1');
-    $check->execute(['nik' => $nikOrRm]);
-    if ($check->fetch()) {
+    $query = new MongoDB\Driver\Query(
+        ['nik_or_rm' => $nikOrRm, 'deleted_at' => null],
+        ['limit' => 1]
+    );
+    $existing = $manager->executeQuery($usersNs, $query)->toArray();
+    if (!empty($existing)) {
         jsonResponse(409, ['message' => 'NIK / No. RM sudah terdaftar.']);
     }
 
+    $oid = new MongoDB\BSON\ObjectId();
     $hash = password_hash($password, PASSWORD_DEFAULT);
-    $stmt = $pdo->prepare(
-        'INSERT INTO users (nik_or_rm, name, password_hash, role) VALUES (:nik, :name, :hash, "patient")'
-    );
-    $stmt->execute([
-        'nik' => $nikOrRm,
+    $now = new MongoDB\BSON\UTCDateTime();
+
+    $bulk = new MongoDB\Driver\BulkWrite();
+    $bulk->insert([
+        '_id' => $oid,
+        'nik_or_rm' => $nikOrRm,
         'name' => $name,
-        'hash' => $hash,
+        'password_hash' => $hash,
+        'role' => 'patient',
+        'deleted_at' => null,
+        'created_at' => $now,
     ]);
+    $manager->executeBulkWrite($usersNs, $bulk);
 
     $user = [
-        'id' => (int)$pdo->lastInsertId(),
+        'id' => (string)$oid,
         'nik_or_rm' => $nikOrRm,
         'name' => $name,
         'role' => 'patient',
@@ -87,21 +97,22 @@ if ($action === 'login') {
         jsonResponse(400, ['message' => 'NIK/No. RM dan password wajib diisi.']);
     }
 
-    $stmt = $pdo->prepare(
-        'SELECT id, nik_or_rm, name, password_hash, role FROM users WHERE nik_or_rm = :nik AND deleted_at IS NULL LIMIT 1'
+    $query = new MongoDB\Driver\Query(
+        ['nik_or_rm' => $nikOrRm, 'deleted_at' => null],
+        ['limit' => 1]
     );
-    $stmt->execute(['nik' => $nikOrRm]);
-    $row = $stmt->fetch();
+    $docs = $manager->executeQuery($usersNs, $query)->toArray();
+    $doc = $docs[0] ?? null;
 
-    if (!$row || !password_verify($password, (string)$row['password_hash'])) {
+    if (!$doc || !password_verify($password, (string)($doc->password_hash ?? ''))) {
         jsonResponse(401, ['message' => 'Kredensial tidak valid.']);
     }
 
     $user = [
-        'id' => (int)$row['id'],
-        'nik_or_rm' => (string)$row['nik_or_rm'],
-        'name' => (string)$row['name'],
-        'role' => (string)$row['role'],
+        'id' => (string)$doc->_id,
+        'nik_or_rm' => (string)$doc->nik_or_rm,
+        'name' => (string)$doc->name,
+        'role' => (string)$doc->role,
     ];
     $_SESSION['user'] = $user;
     jsonResponse(200, ['message' => 'Login berhasil.', 'user' => $user]);
