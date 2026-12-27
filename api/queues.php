@@ -4,6 +4,18 @@ declare(strict_types=1);
 session_start();
 require_once dirname(__DIR__) . '/config/database.php';
 
+function parseObjectId(string $id): ?MongoDB\BSON\ObjectId
+{
+    if (!preg_match('/^[a-f0-9]{24}$/i', $id)) {
+        return null;
+    }
+    try {
+        return new MongoDB\BSON\ObjectId($id);
+    } catch (Throwable) {
+        return null;
+    }
+}
+
 if (empty($_SESSION['user'])) {
     jsonResponse(401, ['message' => 'Silakan login terlebih dahulu.']);
 }
@@ -11,7 +23,11 @@ if (empty($_SESSION['user'])) {
 $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
 $user = $_SESSION['user'];
 $isAdmin = (($user['role'] ?? '') === 'admin');
-$pdo = getDB();
+$manager = getMongoManager();
+
+$regNs = mongoNs('registrations');
+$usersNs = mongoNs('users');
+$doctorsNs = mongoNs('doctors');
 
 $raw = file_get_contents('php://input');
 $input = json_decode($raw ?: '', true);
@@ -21,43 +37,102 @@ if (!is_array($input)) {
 
 if ($method === 'GET') {
     $archived = (($_GET['archived'] ?? '0') === '1') && $isAdmin;
-    $where = $archived ? 'WHERE r.deleted_at IS NOT NULL' : 'WHERE r.deleted_at IS NULL';
-    $params = [];
+    $filter = ['deleted_at' => $archived ? ['$ne' => null] : null];
 
     if (!$isAdmin) {
-        $where .= ' AND r.user_id = :user_id';
-        $params['user_id'] = (int)$user['id'];
+        $filter['user_id'] = (string)$user['id'];
     }
 
-    $sql = "SELECT r.id, r.user_id, r.doctor_id, r.visit_date, r.service_name,
-                   r.queue_number, r.status, r.deleted_at, r.created_at,
-                   u.name AS patient_name, u.nik_or_rm,
-                   d.name AS doctor_name, d.polyclinic
-            FROM registrations r
-            JOIN users u ON u.id = r.user_id
-            JOIN doctors d ON d.id = r.doctor_id
-            {$where}
-            ORDER BY r.visit_date DESC, r.queue_number ASC";
+    $query = new MongoDB\Driver\Query(
+        $filter,
+        ['sort' => ['visit_date' => -1, 'queue_number' => 1]]
+    );
+    $docs = $manager->executeQuery($regNs, $query)->toArray();
 
-    $stmt = $pdo->prepare($sql);
-    $stmt->execute($params);
-    $rows = $stmt->fetchAll();
+    // Ambil map user & doctor untuk melengkapi nama/poli
+    $userMap = [];
+    $doctorMap = [];
 
-    // Ringkasan statistik untuk dashboard & mockup SehatPlus
+    $userOids = [];
+    $doctorOids = [];
+    foreach ($docs as $d) {
+        $uOid = parseObjectId((string)($d->user_id ?? ''));
+        if ($uOid !== null) {
+            $userOids[(string)$uOid] = $uOid;
+        }
+        $docOid = parseObjectId((string)($d->doctor_id ?? ''));
+        if ($docOid !== null) {
+            $doctorOids[(string)$docOid] = $docOid;
+        }
+    }
+
+    if (!empty($userOids)) {
+        $uQuery = new MongoDB\Driver\Query(['_id' => ['$in' => array_values($userOids)]]);
+        foreach ($manager->executeQuery($usersNs, $uQuery) as $u) {
+            $userMap[(string)$u->_id] = [
+                'name' => (string)($u->name ?? ''),
+                'nik_or_rm' => (string)($u->nik_or_rm ?? ''),
+            ];
+        }
+    }
+
+    if (!empty($doctorOids)) {
+        $dQuery = new MongoDB\Driver\Query(['_id' => ['$in' => array_values($doctorOids)]]);
+        foreach ($manager->executeQuery($doctorsNs, $dQuery) as $doc) {
+            $doctorMap[(string)$doc->_id] = [
+                'name' => (string)($doc->name ?? ''),
+                'polyclinic' => (string)($doc->polyclinic ?? ''),
+            ];
+        }
+    }
+
+    $rows = [];
     $summary = [
-        'total' => count($rows),
+        'total' => 0,
         'waiting' => 0,
         'called' => 0,
         'done' => 0,
         'current_queue' => null,
     ];
-    foreach ($rows as $row) {
-        $st = (string)$row['status'];
-        if (isset($summary[$st])) {
-            $summary[$st]++;
+
+    foreach ($docs as $d) {
+        $uid = (string)($d->user_id ?? '');
+        $did = (string)($d->doctor_id ?? '');
+        $status = (string)($d->status ?? 'waiting');
+        $qNum = (int)($d->queue_number ?? 0);
+
+        $createdAtStr = null;
+        if (($d->created_at ?? null) instanceof MongoDB\BSON\UTCDateTime) {
+            $createdAtStr = $d->created_at->toDateTime()->format('Y-m-d H:i:s');
         }
-        if ($st === 'called' && $summary['current_queue'] === null) {
-            $summary['current_queue'] = (int)$row['queue_number'];
+
+        $deletedAtStr = null;
+        if (($d->deleted_at ?? null) instanceof MongoDB\BSON\UTCDateTime) {
+            $deletedAtStr = $d->deleted_at->toDateTime()->format('Y-m-d H:i:s');
+        }
+
+        $rows[] = [
+            'id' => (string)$d->_id,
+            'user_id' => $uid,
+            'doctor_id' => $did,
+            'visit_date' => (string)($d->visit_date ?? ''),
+            'service_name' => (string)($d->service_name ?? ''),
+            'queue_number' => $qNum,
+            'status' => $status,
+            'deleted_at' => $deletedAtStr,
+            'created_at' => $createdAtStr,
+            'patient_name' => $userMap[$uid]['name'] ?? '',
+            'nik_or_rm' => $userMap[$uid]['nik_or_rm'] ?? '',
+            'doctor_name' => $doctorMap[$did]['name'] ?? '',
+            'polyclinic' => $doctorMap[$did]['polyclinic'] ?? '',
+        ];
+
+        $summary['total']++;
+        if (isset($summary[$status])) {
+            $summary[$status]++;
+        }
+        if ($status === 'called' && $summary['current_queue'] === null) {
+            $summary['current_queue'] = $qNum;
         }
     }
 
@@ -65,73 +140,80 @@ if ($method === 'GET') {
 }
 
 if ($method === 'POST') {
-    $doctorId = filter_var($input['doctor_id'] ?? 0, FILTER_VALIDATE_INT);
+    $doctorIdRaw = trim((string)($input['doctor_id'] ?? ''));
+    $doctorOid = parseObjectId($doctorIdRaw);
     $visitDate = trim((string)($input['visit_date'] ?? ''));
     $serviceName = trim((string)($input['service_name'] ?? ''));
 
     $dateValid = (bool)preg_match('/^\d{4}-\d{2}-\d{2}$/', $visitDate);
-    if ($doctorId === false || $doctorId < 1 || !$dateValid || mb_strlen($serviceName) < 3) {
+    if ($doctorOid === null || !$dateValid || mb_strlen($serviceName) < 3) {
         jsonResponse(400, ['message' => 'Dokter, tanggal (YYYY-MM-DD), dan layanan wajib valid.']);
     }
 
-    $docStmt = $pdo->prepare('SELECT id, quota FROM doctors WHERE id = :id AND deleted_at IS NULL LIMIT 1');
-    $docStmt->execute(['id' => $doctorId]);
-    $doctor = $docStmt->fetch();
+    $docQuery = new MongoDB\Driver\Query(['_id' => $doctorOid, 'deleted_at' => null], ['limit' => 1]);
+    $doctor = $manager->executeQuery($doctorsNs, $docQuery)->toArray()[0] ?? null;
     if (!$doctor) {
         jsonResponse(404, ['message' => 'Jadwal dokter tidak ditemukan.']);
     }
 
-    $qStmt = $pdo->prepare(
-        'SELECT COALESCE(MAX(queue_number), 0) AS max_q
-         FROM registrations
-         WHERE doctor_id = :doctor_id AND visit_date = :visit_date AND deleted_at IS NULL'
+    $qQuery = new MongoDB\Driver\Query(
+        [
+            'doctor_id' => (string)$doctorOid,
+            'visit_date' => $visitDate,
+            'deleted_at' => null,
+        ],
+        ['sort' => ['queue_number' => -1], 'limit' => 1]
     );
-    $qStmt->execute(['doctor_id' => $doctorId, 'visit_date' => $visitDate]);
-    $nextQueue = (int)$qStmt->fetchColumn() + 1;
+    $lastDoc = $manager->executeQuery($regNs, $qQuery)->toArray()[0] ?? null;
+    $nextQueue = ($lastDoc ? (int)($lastDoc->queue_number ?? 0) : 0) + 1;
 
-    if ($nextQueue > (int)$doctor['quota']) {
+    $quota = (int)($doctor->quota ?? 0);
+    if ($nextQueue > $quota) {
         jsonResponse(409, ['message' => 'Kuota antrean pada tanggal tersebut sudah penuh.']);
     }
 
-    $ins = $pdo->prepare(
-        'INSERT INTO registrations (user_id, doctor_id, visit_date, service_name, queue_number)
-         VALUES (:user_id, :doctor_id, :visit_date, :service_name, :queue_number)'
-    );
-    $ins->execute([
-        'user_id' => (int)$user['id'],
-        'doctor_id' => $doctorId,
+    $oid = new MongoDB\BSON\ObjectId();
+    $bulk = new MongoDB\Driver\BulkWrite();
+    $bulk->insert([
+        '_id' => $oid,
+        'user_id' => (string)$user['id'],
+        'doctor_id' => (string)$doctorOid,
         'visit_date' => $visitDate,
         'service_name' => $serviceName,
         'queue_number' => $nextQueue,
+        'status' => 'waiting',
+        'deleted_at' => null,
+        'created_at' => new MongoDB\BSON\UTCDateTime(),
     ]);
+    $manager->executeBulkWrite($regNs, $bulk);
 
     jsonResponse(201, [
         'message' => 'Pendaftaran berhasil.',
-        'id' => (int)$pdo->lastInsertId(),
+        'id' => (string)$oid,
         'queue_number' => $nextQueue,
     ]);
 }
 
-$id = filter_var($_GET['id'] ?? ($input['id'] ?? 0), FILTER_VALIDATE_INT);
-if ($id === false || $id < 1) {
+$rawId = trim((string)($_GET['id'] ?? ($input['id'] ?? '')));
+$oid = parseObjectId($rawId);
+if ($oid === null) {
     jsonResponse(400, ['message' => 'ID pendaftaran tidak valid.']);
 }
 
 if ($method === 'PUT') {
-    $stmt = $pdo->prepare('SELECT * FROM registrations WHERE id = :id AND deleted_at IS NULL LIMIT 1');
-    $stmt->execute(['id' => $id]);
-    $existing = $stmt->fetch();
+    $query = new MongoDB\Driver\Query(['_id' => $oid, 'deleted_at' => null], ['limit' => 1]);
+    $existing = $manager->executeQuery($regNs, $query)->toArray()[0] ?? null;
     if (!$existing) {
         jsonResponse(404, ['message' => 'Data pendaftaran tidak ditemukan.']);
     }
-    if (!$isAdmin && (int)$existing['user_id'] !== (int)$user['id']) {
+    if (!$isAdmin && (string)($existing->user_id ?? '') !== (string)$user['id']) {
         jsonResponse(403, ['message' => 'Tidak berhak mengubah data ini.']);
     }
 
-    $visitDate = trim((string)($input['visit_date'] ?? $existing['visit_date']));
-    $serviceName = trim((string)($input['service_name'] ?? $existing['service_name']));
+    $visitDate = trim((string)($input['visit_date'] ?? ($existing->visit_date ?? '')));
+    $serviceName = trim((string)($input['service_name'] ?? ($existing->service_name ?? '')));
     $allowedStatus = ['waiting', 'called', 'done'];
-    $status = (string)$existing['status'];
+    $status = (string)($existing->status ?? 'waiting');
 
     if ($isAdmin && isset($input['status']) && in_array($input['status'], $allowedStatus, true)) {
         $status = (string)$input['status'];
@@ -141,17 +223,16 @@ if ($method === 'PUT') {
         jsonResponse(400, ['message' => 'Tanggal atau layanan tidak valid.']);
     }
 
-    $upd = $pdo->prepare(
-        'UPDATE registrations
-         SET visit_date = :visit_date, service_name = :service_name, status = :status
-         WHERE id = :id'
+    $bulk = new MongoDB\Driver\BulkWrite();
+    $bulk->update(
+        ['_id' => $oid, 'deleted_at' => null],
+        ['$set' => [
+            'visit_date' => $visitDate,
+            'service_name' => $serviceName,
+            'status' => $status,
+        ]]
     );
-    $upd->execute([
-        'visit_date' => $visitDate,
-        'service_name' => $serviceName,
-        'status' => $status,
-        'id' => $id,
-    ]);
+    $manager->executeBulkWrite($regNs, $bulk);
 
     jsonResponse(200, ['message' => 'Data pendaftaran diperbarui.']);
 }
@@ -160,30 +241,36 @@ if ($method === 'PATCH') {
     if (!$isAdmin) {
         jsonResponse(403, ['message' => 'Akses khusus admin untuk memulihkan arsip.']);
     }
-    $stmt = $pdo->prepare(
-        'UPDATE registrations SET deleted_at = NULL WHERE id = :id AND deleted_at IS NOT NULL'
+
+    $bulk = new MongoDB\Driver\BulkWrite();
+    $bulk->update(
+        ['_id' => $oid, 'deleted_at' => ['$ne' => null]],
+        ['$set' => ['deleted_at' => null]]
     );
-    $stmt->execute(['id' => $id]);
-    if ($stmt->rowCount() === 0) {
+    $result = $manager->executeBulkWrite($regNs, $bulk);
+    if ($result->getModifiedCount() === 0) {
         jsonResponse(404, ['message' => 'Data arsip tidak ditemukan.']);
     }
+
     jsonResponse(200, ['message' => 'Data pendaftaran dipulihkan.']);
 }
 
 if ($method === 'DELETE') {
-    $stmt = $pdo->prepare('SELECT user_id FROM registrations WHERE id = :id AND deleted_at IS NULL LIMIT 1');
-    $stmt->execute(['id' => $id]);
-    $existing = $stmt->fetch();
+    $query = new MongoDB\Driver\Query(['_id' => $oid, 'deleted_at' => null], ['limit' => 1]);
+    $existing = $manager->executeQuery($regNs, $query)->toArray()[0] ?? null;
     if (!$existing) {
         jsonResponse(404, ['message' => 'Data tidak ditemukan atau sudah diarsipkan.']);
     }
-    if (!$isAdmin && (int)$existing['user_id'] !== (int)$user['id']) {
+    if (!$isAdmin && (string)($existing->user_id ?? '') !== (string)$user['id']) {
         jsonResponse(403, ['message' => 'Tidak berhak membatalkan pendaftaran ini.']);
     }
 
-    // Soft delete: tidak menghapus baris dari database
-    $del = $pdo->prepare('UPDATE registrations SET deleted_at = NOW() WHERE id = :id');
-    $del->execute(['id' => $id]);
+    $bulk = new MongoDB\Driver\BulkWrite();
+    $bulk->update(
+        ['_id' => $oid, 'deleted_at' => null],
+        ['$set' => ['deleted_at' => new MongoDB\BSON\UTCDateTime()]]
+    );
+    $manager->executeBulkWrite($regNs, $bulk);
 
     jsonResponse(200, ['message' => 'Pendaftaran dipindahkan ke arsip (soft delete).']);
 }
